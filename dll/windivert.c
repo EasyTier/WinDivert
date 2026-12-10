@@ -122,14 +122,55 @@ static BOOLEAN WinDivertDriverInstall(VOID);
 #include "windivert_helper.c"
 
 /*
- * Thread local.
- */
-static DWORD windivert_tls_idx;
-
-/*
  * Current DLL hmodule.
  */
 static HMODULE module = NULL;
+
+#ifdef WINDIVERT_STATIC
+/* Static callers do not receive WinDivertDllEntry notifications. */
+static INIT_ONCE windivert_event_once = INIT_ONCE_STATIC_INIT;
+static DWORD windivert_fls_idx;
+
+static VOID CALLBACK WinDivertFreeEvent(PVOID event)
+{
+    CloseHandle((HANDLE)event);
+}
+
+static void WinDivertFreeEventSlot(void)
+{
+    DWORD idx = windivert_fls_idx;
+    windivert_fls_idx = FLS_OUT_OF_INDEXES;
+    FlsFree(idx);
+}
+
+static BOOL CALLBACK WinDivertInitEventSlot(PINIT_ONCE once, PVOID param,
+    PVOID *context)
+{
+    HMODULE owner;
+    DWORD idx;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)&windivert_event_once, &owner))
+    {
+        return FALSE;
+    }
+    idx = FlsAlloc(WinDivertFreeEvent);
+    if (idx == FLS_OUT_OF_INDEXES)
+    {
+        return FALSE;
+    }
+    /* Only a DLL can unload before the process and its FLS callbacks. */
+    if (owner != GetModuleHandleW(NULL) && atexit(WinDivertFreeEventSlot) != 0)
+    {
+        FlsFree(idx);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    windivert_fls_idx = idx;
+    return TRUE;
+}
+#else
+static DWORD windivert_tls_idx;
 
 /*
  * Dll Entry
@@ -174,6 +215,8 @@ BOOL APIENTRY WinDivertDllEntry(HANDLE module0, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+
+#endif      /* WINDIVERT_STATIC */
 
 /*
  * Test if we should use the 32-bit or 64-bit driver.
@@ -389,26 +432,12 @@ static BOOL WinDivertIoControlEx(HANDLE handle, DWORD code,
     return result;
 }
 
-/*
- * Perform a DeviceIoControl.
- */
-static BOOL WinDivertIoControl(HANDLE handle, DWORD code,
-    PWINDIVERT_IOCTL ioctl, PVOID buf, UINT len, UINT *iolen)
+/* Complete synchronous I/O before returning the event to its owner. */
+static BOOL WinDivertIoControlWithEvent(HANDLE handle, DWORD code,
+    PWINDIVERT_IOCTL ioctl, PVOID buf, UINT len, UINT *iolen, HANDLE event)
 {
     OVERLAPPED overlapped;
     DWORD iolen0;
-    HANDLE event;
-
-    event = (HANDLE)TlsGetValue(windivert_tls_idx);
-    if (event == (HANDLE)NULL)
-    {
-        event = CreateEvent(NULL, FALSE, FALSE, NULL);
-        if (event == NULL)
-        {
-            return FALSE;
-        }
-        TlsSetValue(windivert_tls_idx, (LPVOID)event);
-    }
 
     memset(&overlapped, 0, sizeof(overlapped));
     overlapped.hEvent = event;
@@ -426,6 +455,59 @@ static BOOL WinDivertIoControl(HANDLE handle, DWORD code,
         }
     }
     return TRUE;
+}
+
+/*
+ * Perform a DeviceIoControl.
+ */
+static BOOL WinDivertIoControl(HANDLE handle, DWORD code,
+    PWINDIVERT_IOCTL ioctl, PVOID buf, UINT len, UINT *iolen)
+{
+    HANDLE event;
+
+#ifdef WINDIVERT_STATIC
+    if (!InitOnceExecuteOnce(&windivert_event_once, WinDivertInitEventSlot,
+            NULL, NULL))
+    {
+        return FALSE;
+    }
+    event = (windivert_fls_idx == FLS_OUT_OF_INDEXES? NULL:
+        (HANDLE)FlsGetValue(windivert_fls_idx));
+#else
+    event = (HANDLE)TlsGetValue(windivert_tls_idx);
+#endif
+    if (event == (HANDLE)NULL)
+    {
+        event = CreateEvent(NULL, FALSE, FALSE, NULL);
+        if (event == NULL)
+        {
+            return FALSE;
+        }
+#ifdef WINDIVERT_STATIC
+        if (windivert_fls_idx == FLS_OUT_OF_INDEXES)
+        {
+            /* Earlier-registered DLL exit handlers can still perform I/O. */
+            BOOL result = WinDivertIoControlWithEvent(handle, code, ioctl,
+                buf, len, iolen, event);
+            DWORD err = GetLastError();
+            CloseHandle(event);
+            SetLastError(err);
+            return result;
+        }
+        if (!FlsSetValue(windivert_fls_idx, event))
+        {
+            DWORD err = GetLastError();
+            CloseHandle(event);
+            SetLastError(err);
+            return FALSE;
+        }
+#else
+        TlsSetValue(windivert_tls_idx, (LPVOID)event);
+#endif
+    }
+
+    return WinDivertIoControlWithEvent(handle, code, ioctl, buf, len, iolen,
+        event);
 }
 
 /*
